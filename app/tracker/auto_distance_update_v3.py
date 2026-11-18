@@ -1,11 +1,13 @@
 # ========== Importing Libraries ==========
 import asyncio
 import inspect
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import requests
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
@@ -1374,23 +1376,32 @@ async def emit_status(
     t: DistanceTrackingState,
     status: ShipmentStatus,
     reading: Optional[GPSReading],
+    location_override: Optional[Tuple[float, float, str]] = None,
 ):
     """
     Same building blocks as send_status_message() in auto_update.py
     (STATUS_FUNCTIONS -> update_shipment_status -> WhatsApp), but it reuses the
     GPS reading we already fetched instead of calling the GPS API again.
-    """
-    if reading is None:
-        reading = await gps_session.get_truck_reading(t.truck_number)
 
-    if reading is not None:
-        latitude, longitude = reading.latitude, reading.longitude
-        current_location, speed = reading.address, reading.speed
+    location_override = (latitude, longitude, address_text). When given
+    (manual=True on /advance), the status is saved/sent with the MILESTONE's
+    location and the live GPS API is not called at all.
+    """
+    if location_override is not None:
+        latitude, longitude, current_location = location_override
+        speed = 0.0
     else:
-        ms = t.active
-        latitude, longitude = ms.latitude, ms.longitude
-        current_location, speed = "Location unavailable", 0.0
-    
+        if reading is None:
+            reading = await gps_session.get_truck_reading(t.truck_number)
+
+        if reading is not None:
+            latitude, longitude = reading.latitude, reading.longitude
+            current_location, speed = reading.address, reading.speed
+        else:
+            ms = t.active
+            latitude, longitude = ms.latitude, ms.longitude
+            current_location, speed = "Location unavailable", 0.0
+
     # message = STATUS_FUNCTIONS[status](
     #     job_number=t.job_number,
     #     truck_number=t.truck_number,
@@ -2487,6 +2498,45 @@ class ManualAdvanceRequest(BaseModel):
     resume_gps_tracking: bool = False
     # Testing only: bypass the "truck must be at the pickup" location check.
     skip_location_check: bool = False
+    # False (default) -> status uses the truck's live GPS location.
+    # True            -> status uses the active milestone's lat/lng, with the
+    #                    address looked up from those coordinates.
+    manual: bool = False
+
+
+# ============ Reverse geocoding (used when manual=True) ============
+
+def get_address_from_latlng(lat, lng) -> Optional[str]:
+    """Google reverse-geocode: (lat, lng) -> formatted address, or None on failure."""
+    api_key = settings.gmap_key
+    if not api_key:
+        print("Geocoding skipped: no Google Maps API key configured.")
+        return None
+
+    url = "https://maps.googleapis.com/maps/api/geocode/json"
+    params = {"latlng": f"{lat},{lng}", "key": api_key}
+
+    try:
+        response = requests.get(url, params=params, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+
+        if data["status"] == "OK" and data["results"]:
+            return data["results"][0]["formatted_address"]
+
+        print("Geocoding failed:", data["status"])
+        return None
+
+    except requests.RequestException as e:
+        print("Error:", e)
+        return None
+
+
+async def _milestone_location_text(ms: Milestone) -> str:
+    """Address of a milestone. requests is blocking, so it runs in a worker thread."""
+    address = await asyncio.to_thread(get_address_from_latlng, ms.latitude, ms.longitude)
+    # Last-resort fallback so the message is never empty if geocoding fails.
+    return address or f"{ms.latitude:.6f}, {ms.longitude:.6f}"
 
 
 async def advance_milestone_manually(truck_number: str, job_number: str, payload: ManualAdvanceRequest = None) -> dict:
@@ -2544,6 +2594,15 @@ async def advance_milestone_manually(truck_number: str, job_number: str, payload
     now = _now()
     ms = t.active
 
+    # manual=True -> every status in this call carries the MILESTONE's
+    # location (looked up once). manual=False -> live GPS, as before.
+    override: Optional[Tuple[float, float, str]] = None
+    if payload.manual:
+        override = (ms.latitude, ms.longitude, await _milestone_location_text(ms))
+
+    async def _emit(status: ShipmentStatus):
+        await emit_status(t, status, None, location_override=override)
+
     if ms.type in ("pickup", "pickup_stop"):
         if t.shipment_status not in (ShipmentStatus.ARRIVED_AT_PICKUP_HUB, ShipmentStatus.WAITING_FOR_PICKUP):
             ms.arrived_at = ms.arrived_at or now
@@ -2554,14 +2613,14 @@ async def advance_milestone_manually(truck_number: str, job_number: str, payload
             t.pickup_stationary_since = None
             t.movement_started_at = None
             t.last_moving_at = None
-            await emit_status(t, ShipmentStatus.ARRIVED_AT_PICKUP_HUB, None)
+            await _emit(ShipmentStatus.ARRIVED_AT_PICKUP_HUB)
         elif t.shipment_status == ShipmentStatus.ARRIVED_AT_PICKUP_HUB:
-            await emit_status(t, ShipmentStatus.WAITING_FOR_PICKUP, None)
+            await _emit(ShipmentStatus.WAITING_FOR_PICKUP)
         else:  # WAITING_FOR_PICKUP
             # Always send Picked Up for THIS pickup stop (flag is per-pickup).
-            await emit_status(t, ShipmentStatus.PICKED_UP, None)
+            await _emit(ShipmentStatus.PICKED_UP)
             t.picked_up_sent = True
-            await emit_status(t, ShipmentStatus.IN_TRANSIT, None)
+            await _emit(ShipmentStatus.IN_TRANSIT)
             ms.departed_at = now
             _complete(t, ms, now)
 
@@ -2569,8 +2628,8 @@ async def advance_milestone_manually(truck_number: str, job_number: str, payload
         # Final/single delivery: one call for arrival+pending delivery
         # (no dwell wait) completes the shipment immediately.
         ms.arrived_at = ms.arrived_at or now
-        await emit_status(t, ShipmentStatus.ARRIVED_AT_DELIVERY_HUB, None)
-        await emit_status(t, ShipmentStatus.PENDING_DELIVERED, None)
+        await _emit(ShipmentStatus.ARRIVED_AT_DELIVERY_HUB)
+        await _emit(ShipmentStatus.PENDING_DELIVERED)
         ms.departed_at = now
         _complete(t, ms, now)  # last milestone -> t.finished = True
 
@@ -2580,17 +2639,17 @@ async def advance_milestone_manually(truck_number: str, job_number: str, payload
         # - is what distinguishes "already arrived, waiting on step 2".
         if t.shipment_status != ShipmentStatus.PENDING_DELIVERED:
             ms.arrived_at = ms.arrived_at or now
-            await emit_status(t, ShipmentStatus.ARRIVED_AT_DELIVERY_HUB, None)
-            await emit_status(t, ShipmentStatus.PENDING_DELIVERED, None)
+            await _emit(ShipmentStatus.ARRIVED_AT_DELIVERY_HUB)
+            await _emit(ShipmentStatus.PENDING_DELIVERED)
         else:
-            await emit_status(t, ShipmentStatus.DELIVERED, None)
+            await _emit(ShipmentStatus.DELIVERED)
             ms.departed_at = now
             _complete(t, ms, now)
 
     else:  # transit / border / customs - one call, one status, move on
         status = PASS_THROUGH_MILESTONE_STATUS[ms.type]
         ms.arrived_at = ms.arrived_at or now
-        await emit_status(t, status, None)
+        await _emit(status)
         ms.departed_at = now
         _complete(t, ms, now)
 

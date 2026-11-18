@@ -87,7 +87,7 @@ def update_shipment_status(job_number: str,
             ),
             ""
         )
-
+    
     payload = {
     "main_job_id": truck_data['sub_refer_rtf_id'],
     "sub_job_id": truck_data['rtf_id'],
