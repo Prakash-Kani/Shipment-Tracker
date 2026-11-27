@@ -298,6 +298,114 @@ CHECKPOINTS: Dict[str, List[Tuple[float, float]]] = {
         ],
 }
 
+
+class ManualBackwardRequest(BaseModel):
+    # Same meaning as in ManualAdvanceRequest: stay in manual mode by default.
+    resume_gps_tracking: bool = False
+
+
+async def move_back_milestone_manually(
+    truck_number: str, job_number: str, payload: ManualBackwardRequest = None
+) -> dict:
+    """
+    Opposite of advance_milestone_manually(): steps the tracker back ONE milestone.
+
+        current milestone   -> PENDING  (its progress/timestamps are cleared)
+        previous milestone  -> ACTIVE   (its completion data is cleared)
+
+    No status message / WhatsApp is sent - this only corrects the tracker's
+    position. t.shipment_status is reset internally so the next /advance call
+    on the (re-activated) milestone starts that milestone's sequence from step 1:
+        pickup / pickup_stop -> Arrived at Pickup Hub again
+        delivery_stop        -> Arrived + Pending Delivery again
+        transit/border/customs -> their single status again
+    GPS polling stays paused unless resume_gps_tracking=True.
+    """
+    payload = payload or ManualBackwardRequest()
+    key = _tracker_key(truck_number, job_number)
+
+    async with distance_trackers_lock:
+        t = distance_trackers.get(key)
+    if not t:
+        raise HTTPException(
+            status_code=404,
+            detail="No active tracker for this truck+job. Call /distance-tracking/start first.",
+        )
+    if t.finished:
+        raise HTTPException(status_code=400, detail="This shipment is already finished.")
+
+    idx = t.current_milestone_index
+    if idx == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Already at the first milestone - there is no previous milestone to go back to.",
+        )
+
+    # Stop GPS polling for this job (same pattern as advance).
+    if t.task:
+        t.task.cancel()
+        t.task = None
+    t.paused = True
+
+    current = t.milestones[idx]
+    previous = t.milestones[idx - 1]
+
+    # --- current milestone -> PENDING (wipe any partial progress) ---
+    current.state = MilestoneState.PENDING
+    current.arrived_at = None
+    current.departed_at = None
+    current.completed_at = None
+    current.min_distance_km = float("inf")
+
+    # --- previous milestone -> ACTIVE (undo its completion) ---
+    previous.state = MilestoneState.ACTIVE
+    previous.arrived_at = None
+    previous.departed_at = None
+    previous.completed_at = None
+    previous.min_distance_km = float("inf")
+
+    t.current_milestone_index = idx - 1
+
+    # --- reset per-milestone validation state so the flow restarts cleanly ---
+    t.pickup_stationary_since = None
+    t.movement_started_at = None
+    t.last_moving_at = None
+    t.waiting_for_pickup_sent = False
+    t.picked_up_sent = False
+    t.delivery_inside_since = None
+    t.tracking_history.clear()
+    t.current_distance_km = None
+    t.poll_tier = None
+
+    # Status that makes advance behave as "fresh arrival" for the re-activated
+    # milestone: BOOKED if it is the very first one, otherwise IN_TRANSIT.
+    t.shipment_status = (
+        ShipmentStatus.BOOKED if t.current_milestone_index == 0 else ShipmentStatus.IN_TRANSIT
+    )
+
+    # Persist both changes via the existing save hook (history is never overwritten,
+    # each call is its own record).
+    save_milestone(t.job_number, t.truck_number, {
+        **current.to_dict(), "status": "pending",
+        "reason": "moved back manually",
+    })
+    save_milestone(t.job_number, t.truck_number, {
+        **previous.to_dict(), "status": "updated",
+        "reason": "re-activated by manual backward",
+    })
+
+    _log(
+        t,
+        f"Moved back manually: milestone #{current.sequence} -> PENDING, "
+        f"milestone #{previous.sequence} ({previous.type}) -> ACTIVE",
+    )
+
+    if payload.resume_gps_tracking:
+        t.paused = False
+        t.next_gps_check = _now()
+        t.task = asyncio.create_task(run_distance_tracking(t))
+
+    return t.to_dict()
 # ============ save_milestone(): dedicated milestone persistence hook ============
 #
 # Requirement: "Create a dedicated function for saving milestone information
@@ -2160,12 +2268,27 @@ async def run_distance_tracking(t: DistanceTrackingState):
         _log(t, f"Distance tracking cancelled (paused={t.paused}).")
         raise
 
+    # finally:
+        # A paused record must survive so it can be resumed later. Only ever
+        # touch THIS job's own entry - never another job on the same truck.
+        # async with distance_trackers_lock:
+        #     current = distance_trackers.get(key)
+        #     if current is t and not t.paused:
+        #         distance_trackers.pop(key, None)
     finally:
         # A paused record must survive so it can be resumed later. Only ever
         # touch THIS job's own entry - never another job on the same truck.
+        # Also only pop if this task is still the tracker's CURRENT task: when
+        # a task was cancelled and replaced (advance/backward with
+        # resume_gps_tracking=True), the old task must not remove the tracker
+        # the new task is now running on.
         async with distance_trackers_lock:
             current = distance_trackers.get(key)
-            if current is t and not t.paused:
+            if (
+                current is t
+                and not t.paused
+                and t.task is asyncio.current_task()
+            ):
                 distance_trackers.pop(key, None)
 
 

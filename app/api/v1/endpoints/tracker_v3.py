@@ -12,8 +12,9 @@ from app.tracker.auto_distance_update_v3 import (
     DistanceTrackingRequest,
     RouteMilestoneRequest,
     ManualAdvanceRequest,
+    ManualBackwardRequest,
     advance_milestone_manually,
-
+    move_back_milestone_manually,
     start_distance_tracking,
     handle_distance_workflow_transition,
     stop_distance_tracking,
@@ -405,3 +406,12 @@ async def advance(
     payload: ManualAdvanceRequest = ManualAdvanceRequest(),
 ):
     return await advance_milestone_manually(truck_number, job_number, payload)
+
+@router.post("/distance-tracking/backward")
+async def backward(
+    truck_number: str,
+    job_number: str = Query(...),
+    payload: ManualBackwardRequest = ManualBackwardRequest(),
+):
+    return await move_back_milestone_manually(truck_number, job_number, payload)
+
